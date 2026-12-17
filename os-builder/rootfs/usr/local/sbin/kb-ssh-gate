@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Second-layer fixed Admin-IP SSH gatekeeper invoked via sshd ForceCommand."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+CACHE_FILE = Path("/opt/kbshield/data/admin_allowed.json")
+ENV_FILE = Path("/etc/kbshield/kb.env")
+CORE_URL = os.environ.get("KB_CORE_URL", "http://127.0.0.1:8443")
+
+
+def _ip_in_cidrs(ip_str: str, cidrs: list[str]) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for raw in cidrs:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+            if addr.version == net.version and addr in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _read_env_cidrs() -> list[str]:
+    defaults = ["127.0.0.1/32", "::1/128", "192.168.0.24/32"]
+    if not ENV_FILE.exists():
+        return defaults
+    try:
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            if line.startswith("KB_ADMIN_ALLOWED_CIDRS="):
+                raw = line.split("=", 1)[1].strip()
+                vals = [x.strip() for x in raw.split(",") if x.strip()]
+                if vals:
+                    return vals
+    except Exception:
+        pass
+    return defaults
+
+
+def _is_authorized(client_ip: str) -> tuple[bool, str]:
+    try:
+        addr = ipaddress.ip_address(client_ip)
+        if addr.is_loopback:
+            return True, "Loopback"
+    except ValueError:
+        return False, "Ungültige Client-IP"
+
+    url = f"{CORE_URL.rstrip('/')}/api/admin-ips/check-ip?ip={urllib.parse.quote(client_ip)}"
+    try:
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(data.get("authorized")), str(data.get("reason", ""))
+    except Exception:
+        pass
+
+    # Fallback if kb-core is restarting: check admin_allowed.json cache
+    if CACHE_FILE.exists():
+        try:
+            cached = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            all_cidrs = [*cached.get("v4", []), *cached.get("v6", [])]
+            if _ip_in_cidrs(client_ip, all_cidrs):
+                return True, "Erlaubt via lokalem Admin-IP-Cache"
+            return False, "Client-IP nicht im lokalen Admin-IP-Cache freigegeben"
+        except Exception:
+            pass
+
+    # Early bootstrap fallback strictly from configured KB_ADMIN_ALLOWED_CIDRS
+    if _ip_in_cidrs(client_ip, _read_env_cidrs()):
+        return True, "Erlaubt via vorkonfigurierter Admin-IP"
+    return False, "Client-IP nicht als feste Admin-IP hinterlegt"
+
+
+def main() -> int:
+    ssh_conn = os.environ.get("SSH_CONNECTION", "").strip()
+    client_ip = ssh_conn.split()[0] if ssh_conn else ""
+    if not client_ip:
+        print("KB Shield Admin-Gate: Keine Client-IP erkannt.", file=sys.stderr)
+        return 1
+
+    ok, reason = _is_authorized(client_ip)
+    if not ok:
+        print(
+            f"\r\n[KB Shield ADMIN-IP-SCHUTZ] SSH-Zugriff für {client_ip} verweigert: {reason}\r\n",
+            file=sys.stderr,
+        )
+        return 1
+
+    orig_cmd = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    shell = os.environ.get("SHELL", "/bin/bash")
+    if orig_cmd:
+        os.execvp(shell, [shell, "-c", orig_cmd])
+    else:
+        os.execvp(shell, [shell, "-l"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

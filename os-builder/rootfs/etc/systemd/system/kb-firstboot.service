@@ -1,0 +1,12 @@
+[Unit]
+Description=KB Shield First-Boot Secret & TLS Provisioning
+Before=kb-core.service kb-tarpit.service kb-agent.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kb-firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

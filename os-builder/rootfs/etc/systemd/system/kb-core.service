@@ -1,0 +1,19 @@
+[Unit]
+Description=KB Shield Core Zero-AI SOAR, Hermes & Threat-Graph Engine
+After=network-online.target nftables.service kb-firstboot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/kbshield
+EnvironmentFile=-/etc/kbshield/kb.env
+ExecStart=/opt/kbshield/venv/bin/python -m uvicorn kb_core.app:app --host 0.0.0.0 --port 8443
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

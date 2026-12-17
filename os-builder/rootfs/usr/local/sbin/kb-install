@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# KB Shield Linux USB-to-SSD Installer (UEFI + BIOS hybrid + Fixed Admin-IP Setup)
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Bitte als root ausführen: sudo kb-install"
+    exit 1
+fi
+
+echo "============================================================"
+echo "  KB Shield Linux 1.0 — SSD/NVMe Installer"
+echo "============================================================"
+echo
+echo "Verfügbare Datenträger:"
+lsblk -d -p -o NAME,SIZE,MODEL,TRAN,TYPE | grep -E "NAME|disk" || true
+echo
+
+read -r -p "Ziel-Laufwerk angeben (z. B. /dev/nvme0n1 oder /dev/sda): " TARGET_DISK
+if [[ ! -b "${TARGET_DISK}" ]]; then
+    echo "Fehler: '${TARGET_DISK}' ist kein gültiges Block-Gerät."
+    exit 1
+fi
+
+echo
+echo "============================================================"
+echo "  Ersteinrichtung: Feste Admin-IP (SSH :22 & Cockpit :8443)"
+echo "============================================================"
+EXISTING_LINE=""
+if [[ -f /etc/kbshield/kb.env ]]; then
+    EXISTING_LINE="$(grep '^KB_ADMIN_ALLOWED_CIDRS=' /etc/kbshield/kb.env | cut -d= -f2- || true)"
+fi
+EXISTING_NON_LO="$(python3 -c '
+import ipaddress, sys
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+vals = []
+for part in raw.split(","):
+    s = part.strip()
+    if not s: continue
+    try:
+        n = ipaddress.ip_network(s, strict=False)
+        if not n.network_address.is_loopback:
+            vals.append(str(n))
+    except ValueError:
+        pass
+print(",".join(vals) or "192.168.0.24/32")
+' "${EXISTING_LINE}")"
+
+echo "Aktuell hinterlegte Admin-IP(s): ${EXISTING_NON_LO}"
+echo "Nur explizit eingetragene Arbeitsplätze dürfen per SSH (:22) und Web-Cockpit (:8443) zugreifen."
+
+FINAL_ADMIN_IPS="${EXISTING_NON_LO}"
+while true; do
+    read -r -p "Feste Admin-IP(s) für diesen Standort eingeben (z. B. 192.168.178.50, Enter = behalten): " INPUT_IPS
+    INPUT_IPS="$(echo "${INPUT_IPS}" | xargs || true)"
+    if [[ -z "${INPUT_IPS}" ]]; then
+        break
+    fi
+    if VALIDATED="$(python3 -c '
+import ipaddress, sys
+out = []
+for p in sys.argv[1].split(","):
+    s = p.strip()
+    if not s: continue
+    if "/" in s:
+        out.append(str(ipaddress.ip_network(s, strict=False)))
+    else:
+        a = ipaddress.ip_address(s)
+        out.append(f"{a}/32" if a.version == 4 else f"{a}/128")
+if not out:
+    sys.exit(1)
+print(",".join(out))
+' "${INPUT_IPS}" 2>/dev/null)"; then
+        read -r -p "Bisherige Admin-IP(s) (${EXISTING_NON_LO}) zusätzlich behalten? [j/N]: " KEEP_OLD
+        if [[ "${KEEP_OLD,,}" == "j" || "${KEEP_OLD,,}" == "ja" || "${KEEP_OLD,,}" == "y" ]]; then
+            FINAL_ADMIN_IPS="${EXISTING_NON_LO},${VALIDATED}"
+        else
+            FINAL_ADMIN_IPS="${VALIDATED}"
+        fi
+        break
+    else
+        echo "Ungültiges IP/CIDR-Format. Beispiel: 192.168.178.50 oder 10.10.20.0/24"
+    fi
+done
+echo "-> Für die SSD konfigurierte Admin-IP(s): ${FINAL_ADMIN_IPS}"
+
+echo
+echo "ACHTUNG: Alle Daten auf '${TARGET_DISK}' werden unwiderruflich gelöscht!"
+read -r -p "Zum Bestätigen exakt 'JA' eingeben: " CONFIRM
+if [[ "${CONFIRM}" != "JA" ]]; then
+    echo "Installation abgebrochen."
+    exit 0
+fi
+
+# Partition layout: GPT with BIOS-boot (1M), EFI ESP (512M), Root (remaining)
+wipefs -af "${TARGET_DISK}"
+parted -s "${TARGET_DISK}" mklabel gpt
+parted -s "${TARGET_DISK}" mkpart biosboot 1MiB 3MiB
+parted -s "${TARGET_DISK}" set 1 bios_grub on
+parted -s "${TARGET_DISK}" mkpart ESP fat32 3MiB 515MiB
+parted -s "${TARGET_DISK}" set 2 esp on
+parted -s "${TARGET_DISK}" mkpart root ext4 515MiB 100%
+partprobe "${TARGET_DISK}"
+sleep 2
+
+if [[ "${TARGET_DISK}" == *"nvme"* || "${TARGET_DISK}" == *"mmcblk"* ]]; then
+    PART_EFI="${TARGET_DISK}p2"
+    PART_ROOT="${TARGET_DISK}p3"
+else
+    PART_EFI="${TARGET_DISK}2"
+    PART_ROOT="${TARGET_DISK}3"
+fi
+
+mkfs.vfat -F32 -n KB-EFI "${PART_EFI}"
+mkfs.ext4 -F -L KB-ROOT "${PART_ROOT}"
+
+MNT="/mnt/kb-install"
+mkdir -p "${MNT}"
+mount "${PART_ROOT}" "${MNT}"
+mkdir -p "${MNT}/boot/efi"
+mount "${PART_EFI}" "${MNT}/boot/efi"
+
+echo "[1/4] Kopiere KB Shield Linux Root-Dateisystem auf ${TARGET_DISK}..."
+rsync -aHAX --info=progress2 \
+    --exclude='/dev/*' \
+    --exclude='/proc/*' \
+    --exclude='/sys/*' \
+    --exclude='/tmp/*' \
+    --exclude='/run/*' \
+    --exclude='/mnt/*' \
+    --exclude='/media/*' \
+    --exclude='/lost+found' \
+    --exclude='/lib/live/*' \
+    --exclude='/opt/kbshield/data/kbshield.db*' \
+    --exclude='/opt/kbshield/data/admin_allowed.json' \
+    --exclude='/opt/kbshield/data/hermes-memory/memory/*' \
+    / "${MNT}/"
+
+mkdir -p "${MNT}/dev" "${MNT}/proc" "${MNT}/sys" "${MNT}/run" "${MNT}/tmp"
+chmod 1777 "${MNT}/tmp"
+
+# Apply strict Fixed Admin-IP settings to the target SSD before first boot
+if [[ -x "${MNT}/usr/local/sbin/kb-admin-ip" ]]; then
+    "${MNT}/usr/local/sbin/kb-admin-ip" --root "${MNT}" --no-live set "${FINAL_ADMIN_IPS}" --label "Admin-Workstation (Ersteinrichtung)"
+fi
+
+# Remove live-boot marker and generate target /etc/fstab
+rm -f "${MNT}/etc/fstab"
+ROOT_UUID="$(blkid -s UUID -o value "${PART_ROOT}")"
+EFI_UUID="$(blkid -s UUID -o value "${PART_EFI}")"
+cat > "${MNT}/etc/fstab" <<EOF
+UUID=${ROOT_UUID}  /          ext4  errors=remount-ro  0  1
+UUID=${EFI_UUID}   /boot/efi  vfat  umask=0077         0  1
+EOF
+
+echo "[2/4] Konfiguriere Chroot & Kernel-Boot..."
+for fs in dev dev/pts proc sys; do
+    mount --bind "/${fs}" "${MNT}/${fs}"
+done
+
+chroot "${MNT}" update-initramfs -u || true
+if [[ -d /sys/firmware/efi ]]; then
+    mount --bind /sys/firmware/efi/efivars "${MNT}/sys/firmware/efi/efivars" || true
+    chroot "${MNT}" grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=KBShield --removable --recheck || true
+    chroot "${MNT}" grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=KBShield --recheck || true
+fi
+chroot "${MNT}" grub-install --target=i386-pc "${TARGET_DISK}" || true
+chroot "${MNT}" update-grub
+
+echo "[3/4] Bereinige Mounts..."
+umount -R "${MNT}" || true
+
+echo "[4/4] Fertig! Feste Admin-IP(s): ${FINAL_ADMIN_IPS}. USB-Stick entfernen und mit 'reboot' neu starten."

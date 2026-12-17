@@ -1,0 +1,10 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.10.0
+httpx>=0.28.0
+google-genai>=3.8.0
+rich>=13.9.0
+psutil>=6.1.0
+pyyaml>=6.0.2
+pytest>=8.3.0
+pytest-asyncio>=0.24.0

@@ -1,0 +1,11 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+os-builder/rootfs/usr/local/sbin/* text eol=lf
+os-builder/rootfs/etc/systemd/system/* text eol=lf
+os-builder/rootfs/etc/nftables.conf text eol=lf
+os-builder/kernel/*.config text eol=lf
+*.png binary
+*.jpg binary

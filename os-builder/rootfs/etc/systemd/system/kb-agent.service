@@ -1,0 +1,18 @@
+[Unit]
+Description=KB Shield Local Host Defense Agent
+After=network-online.target kb-core.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/kbshield
+EnvironmentFile=-/etc/kbshield/kb.env
+ExecStart=/opt/kbshield/venv/bin/python /opt/kbshield/agents/linux/kb_linux_agent.py --core-url http://127.0.0.1:8443 --os-type kbos --tags appliance,elitedesk --enforce
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

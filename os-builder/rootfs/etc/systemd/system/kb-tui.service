@@ -1,0 +1,19 @@
+[Unit]
+Description=KB Shield Live Monitor TUI on tty1
+After=kb-core.service getty@tty1.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/kbshield/kb.env
+ExecStart=/opt/kbshield/venv/bin/python /opt/kbshield/tui/kb_tui.py
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

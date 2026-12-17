@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kbshield
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kb-agent-config
+  namespace: kbshield
+data:
+  # Passe KB_CORE_URL auf die LAN-IP deines HP EliteDesk 800 G3 Mini / Laptops an:
+  KB_CORE_URL: "http://192.168.0.100:8443"
+  KB_OS_TYPE: "k3s-node"
+  KB_HOST_TAGS: "k3s-cluster,linux-server"
+  KB_ENFORCEMENT_MODE: "simulation"
+  KB_LOG_PATHS: "/var/log/auth.log,/var/log/syslog"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kb-agent-secret
+  namespace: kbshield
+type: Opaque
+stringData:
+  KB_AGENT_TOKEN: "replace-with-agent-token-from-appliance"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kb-k3s-agent
+  namespace: kbshield
+  labels:
+    app: kb-k3s-agent
+spec:
+  selector:
+    matchLabels:
+      app: kb-k3s-agent
+  template:
+    metadata:
+      labels:
+        app: kb-k3s-agent
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: kb-agent
+          image: python:3.12-slim
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              pip install --no-cache-dir httpx psutil &&
+              python3 /opt/kb/kb_linux_agent.py
+          envFrom:
+            - configMapRef:
+                name: kb-agent-config
+            - secretRef:
+                name: kb-agent-secret
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+          volumeMounts:
+            - name: host-logs
+              mountPath: /var/log
+              readOnly: true
+            - name: agent-script
+              mountPath: /opt/kb
+              readOnly: true
+      volumes:
+        - name: host-logs
+          hostPath:
+            path: /var/log
+        - name: agent-script
+          configMap:
+            name: kb-agent-script

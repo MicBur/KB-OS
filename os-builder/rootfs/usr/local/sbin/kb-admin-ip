@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""CLI tool to inspect and configure fixed Admin-IPs for SSH (:22) and Cockpit (:8443)."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def _norm(raw: str) -> str:
+    val = raw.strip()
+    if "/" in val:
+        return str(ipaddress.ip_network(val, strict=False))
+    addr = ipaddress.ip_address(val)
+    return f"{addr}/32" if addr.version == 4 else f"{addr}/128"
+
+
+def _parse_csv(raw: str) -> list[str]:
+    out: list[str] = []
+    for part in raw.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        out.append(_norm(s))
+    return out
+
+
+def _read_env_cidrs(env_file: Path) -> list[str]:
+    base = ["127.0.0.1/32", "::1/128"]
+    if not env_file.exists():
+        return [*base, "192.168.0.24/32"]
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        if line.startswith("KB_ADMIN_ALLOWED_CIDRS="):
+            vals = _parse_csv(line.split("=", 1)[1])
+            seen = set(base)
+            res = list(base)
+            for v in vals:
+                if v not in seen:
+                    seen.add(v)
+                    res.append(v)
+            return res
+    return [*base, "192.168.0.24/32"]
+
+
+def _write_env_cidrs(env_file: Path, cidrs: list[str]) -> None:
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    csv_val = ",".join(cidrs)
+    if env_file.exists():
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+        new_lines: list[str] = []
+        found = False
+        for ln in lines:
+            if ln.startswith("KB_ADMIN_ALLOWED_CIDRS="):
+                new_lines.append(f"KB_ADMIN_ALLOWED_CIDRS={csv_val}")
+                found = True
+            else:
+                new_lines.append(ln)
+        if not found:
+            new_lines.append(f"KB_ADMIN_ALLOWED_CIDRS={csv_val}")
+        env_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    else:
+        env_file.write_text(f"KB_ADMIN_ALLOWED_CIDRS={csv_val}\n", encoding="utf-8")
+
+
+def _apply_all(root: Path, cidrs: list[str], label: str, apply_live: bool) -> None:
+    # Always guarantee loopback entries exist first
+    ordered: list[str] = ["127.0.0.1/32", "::1/128"]
+    seen = set(ordered)
+    for c in cidrs:
+        nc = _norm(c)
+        if nc not in seen:
+            seen.add(nc)
+            ordered.append(nc)
+
+    v4 = sorted({c for c in ordered if ipaddress.ip_network(c, strict=False).version == 4})
+    v6 = sorted({c for c in ordered if ipaddress.ip_network(c, strict=False).version == 6})
+
+    env_file = root / "etc/kbshield/kb.env"
+    cache_file = root / "opt/kbshield/data/admin_allowed.json"
+    nft_file = root / "etc/nftables.conf"
+    db_file = root / "opt/kbshield/data/kbshield.db"
+
+    _write_env_cidrs(env_file, ordered)
+
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(
+        json.dumps(
+            {"v4": v4, "v6": v6, "updated_at": datetime.now(timezone.utc).isoformat()},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    if nft_file.exists():
+        text = nft_file.read_text(encoding="utf-8")
+        v4_block = "        elements = { " + ", ".join(v4) + " }"
+        v6_block = "        elements = { " + ", ".join(v6) + " }"
+        text = re.sub(
+            r"(set admin_v4 \{.*?flags interval\r?\n)\s*elements = \{[^}]*\}",
+            rf"\1{v4_block}",
+            text,
+            count=1,
+            flags=re.DOTALL,
+        )
+        text = re.sub(
+            r"(set admin_v6 \{.*?flags interval\r?\n)\s*elements = \{[^}]*\}",
+            rf"\1{v6_block}",
+            text,
+            count=1,
+            flags=re.DOTALL,
+        )
+        nft_file.write_text(text, encoding="utf-8")
+
+    if db_file.exists():
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(str(db_file)) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS admin_ips (cidr TEXT PRIMARY KEY, label TEXT NOT NULL, locked INTEGER NOT NULL, is_loopback INTEGER NOT NULL, created_at TEXT NOT NULL)")
+            conn.execute("DELETE FROM admin_ips")
+            for c in ordered:
+                net = ipaddress.ip_network(c, strict=False)
+                is_lo = net.network_address.is_loopback
+                conn.execute(
+                    "INSERT OR REPLACE INTO admin_ips (cidr, label, locked, is_loopback, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (c, "Localhost (System)" if is_lo else label, 1 if is_lo else 0, 1 if is_lo else 0, now_iso),
+                )
+
+    if apply_live and root == Path("/") and shutil.which("nft"):
+        script = (
+            "flush set inet kb admin_v4\n"
+            "flush set inet kb admin_v6\n"
+            f"add element inet kb admin_v4 {{ {', '.join(v4)} }}\n"
+            f"add element inet kb admin_v6 {{ {', '.join(v6)} }}\n"
+        )
+        subprocess.run(["nft", "-f", "-"], input=script, text=True, check=False)
+
+
+def main() -> int:
+    if os.geteuid() != 0 and "--root" not in sys.argv:
+        print("Bitte als root ausführen: sudo kb-admin-ip ...", file=sys.stderr)
+        return 1
+
+    parser = argparse.ArgumentParser(description="KB Shield Fixed Admin-IP Manager")
+    parser.add_argument("--root", default="/", help="Target rootfs path (default /)")
+    parser.add_argument("--no-live", action="store_true", help="Skip live kernel nft update")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("list", help="Aktuelle Admin-IPs anzeigen")
+    p_add = sub.add_parser("add", help="Admin-IP hinzufügen")
+    p_add.add_argument("cidr")
+    p_add.add_argument("label", nargs="?", default="Admin-Workstation")
+
+    p_rm = sub.add_parser("remove", help="Admin-IP entfernen")
+    p_rm.add_argument("cidr")
+
+    p_set = sub.add_parser("set", help="Alle Nicht-Loopback Admin-IPs setzen (CSV)")
+    p_set.add_argument("csv")
+    p_set.add_argument("--label", default="Admin-Workstation")
+
+    sub.add_parser("wizard", help="Interaktive Admin-IP Ersteinrichtung")
+
+    args = parser.parse_args()
+    root = Path(args.root).resolve()
+    env_file = root / "etc/kbshield/kb.env"
+    current = _read_env_cidrs(env_file)
+    apply_live = not args.no_live
+
+    cmd = args.cmd or "list"
+    if cmd == "list":
+        print("Hinterlegte Admin-IPs:", ", ".join(current))
+        return 0
+    if cmd == "add":
+        target = _norm(args.cidr)
+        updated = [*current, target]
+        _apply_all(root, updated, args.label, apply_live)
+        print(f"Hinzugefügt & aktiviert: {target}")
+        return 0
+    if cmd == "remove":
+        target = _norm(args.cidr)
+        if target in {"127.0.0.1/32", "::1/128"}:
+            print("System-Loopback kann nicht entfernt werden.", file=sys.stderr)
+            return 1
+        remaining = [c for c in current if c != target]
+        non_lo = [c for c in remaining if c not in {"127.0.0.1/32", "::1/128"}]
+        if not non_lo:
+            print("Mindestens eine feste Admin-IP muss aktiv bleiben.", file=sys.stderr)
+            return 1
+        _apply_all(root, remaining, "Admin-Workstation", apply_live)
+        print(f"Entfernt & aktualisiert: {target}")
+        return 0
+    if cmd == "set":
+        parsed = _parse_csv(args.csv)
+        _apply_all(root, parsed, args.label, apply_live)
+        print("Gesetzte Admin-IPs:", ", ".join(_read_env_cidrs(env_file)))
+        return 0
+    if cmd == "wizard":
+        non_lo = [c for c in current if c not in {"127.0.0.1/32", "::1/128"}]
+        print("Aktuelle feste Admin-IP(s):", ", ".join(non_lo) or "(keine)")
+        raw = input("Neue feste Admin-IP(s) eingeben (z. B. 192.168.178.50, kommagetrennt, Enter=Abbrechen): ").strip()
+        if not raw:
+            print("Unverändert.")
+            return 0
+        new_ips = _parse_csv(raw)
+        if non_lo:
+            keep = input(f"Bisherige Admin-IP(s) ({', '.join(non_lo)}) behalten? [j/N]: ").strip().lower()
+            if keep in {"j", "ja", "y", "yes"}:
+                new_ips = [*non_lo, *new_ips]
+        _apply_all(root, new_ips, "Admin-Workstation (Ersteinrichtung)", apply_live)
+        print("Feste Admin-IPs gespeichert:", ", ".join(_read_env_cidrs(env_file)))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

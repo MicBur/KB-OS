@@ -1,0 +1,7 @@
+NAME="KB Shield Linux"
+VERSION="1.0 (Zero-AI Hardened Appliance)"
+ID=kbshield
+ID_LIKE=ubuntu debian
+PRETTY_NAME="KB Shield Linux 1.0 (Hardened Deception & Threat-Graph OS)"
+VERSION_ID="1.0"
+HOME_URL="https://github.com/MicBur"

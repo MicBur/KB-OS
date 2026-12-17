@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p /etc/kbshield /opt/kbshield/data
+chmod 700 /etc/kbshield
+
+DEFAULT_ADMIN_CIDRS="127.0.0.1/32,::1/128,192.168.0.24/32"
+
+ENV_FILE="/etc/kbshield/kb.env"
+if [[ ! -f "${ENV_FILE}" ]]; then
+    ADMIN_TOK="$(openssl rand -hex 24)"
+    AGENT_TOK="$(openssl rand -hex 24)"
+    cat > "${ENV_FILE}" <<EOF
+PYTHONPATH=/opt/kbshield/backend
+KB_DB_PATH=/opt/kbshield/data/kbshield.db
+KB_HERMES_DIR=/opt/kbshield/data/hermes-memory
+KB_FRONTEND_DIST=/opt/kbshield/frontend/dist
+KB_ENFORCEMENT_MODE=enforce
+KB_AI_MODE=none
+KB_AUTO_CONTAIN=true
+KB_SYSLOG_ENABLED=true
+KB_SYSLOG_PORT=5514
+KB_NETFLOW_ENABLED=true
+KB_NETFLOW_PORT=2055
+KB_TARPIT_SSH_PORT=2222
+KB_HONEYPOT_HTTP_PORT=8088
+KB_REQUIRE_AUTH=false
+KB_ADMIN_ALLOWED_CIDRS=${DEFAULT_ADMIN_CIDRS}
+KB_ADMIN_TOKEN=${ADMIN_TOK}
+KB_AGENT_TOKEN=${AGENT_TOK}
+# Optional opt-in only (disabled by Zero-AI company policy): KB_AI_MODE=gemini & GEMINI_API_KEY=...
+EOF
+    chmod 600 "${ENV_FILE}"
+fi
+
+# Strictly for QEMU automated CI verification (QEMU SLIRP NAT source is 10.0.2.2)
+if grep -qiE 'qemu|bochs' /sys/class/dmi/id/sys_vendor 2>/dev/null; then
+    if [[ -x /usr/local/sbin/kb-admin-ip ]]; then
+        /usr/local/sbin/kb-admin-ip add 10.0.2.2/32 "QEMU Test Harness" || true
+    fi
+fi
+
+# Generate SSH host keys if missing on live/first boot
+if [[ ! -f /etc/ssh/ssh_host_ed25519_key ]]; then
+    ssh-keygen -A
+fi
